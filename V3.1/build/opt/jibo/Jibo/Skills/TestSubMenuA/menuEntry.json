@@ -1,0 +1,9 @@
+{
+  "type": "submenu",
+  "title": "Test Submenu",
+  "submenuTitle": "Test Skills",
+  "icon": "resources/icons/fun-stuff.png",
+  "color": "purple",
+  "description": "A submenu containing additional test skills",
+  "order": 20
+}

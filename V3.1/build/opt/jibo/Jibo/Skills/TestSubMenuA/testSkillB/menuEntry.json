@@ -1,0 +1,9 @@
+{
+  "type": "skill",
+  "title": "Test Skill B",
+  "icon": "resources/icons/surprise.png",
+  "color": "green",
+  "skillId": "testSkillB",
+  "description": "A skill inside a submenu",
+  "order": 1
+}
