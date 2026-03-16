@@ -1,9 +1,0 @@
-{
-  "type": "skill",
-  "title": "Test Skill A",
-  "icon": "resources/icons/settings.png",
-  "color": "blue",
-  "skillId": "testSkillA",
-  "description": "A test skill to demonstrate menu integration",
-  "order": 10
-}

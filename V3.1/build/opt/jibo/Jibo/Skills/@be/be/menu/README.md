@@ -12,7 +12,7 @@ When Jibo boots up, the `main-menu-patch.js` module:
 
 ## Quick Start
 
-### Adding a Simple Skill Button to the Menu
+### Adding a Simple Skill Button to the Menu (you really should follow PROVIDERS.md at this point)
 
 1. Create a folder in the `Skills` directory (e.g., `MySkill/`)
 2. Add a `menuEntry.json` file inside:
@@ -53,7 +53,7 @@ When Jibo boots up, the `main-menu-patch.js` module:
 3. Inside that folder, create subfolders for each skill, each with their own `menuEntry.json`
 4. A button will appear in the main menu that opens a submenu with those skills!
 
-## Directory Structure Example
+## Directory Structure Example (OLD)
 
 ```
 /opt/jibo/Jibo/Skills/

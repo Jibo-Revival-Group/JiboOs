@@ -10,11 +10,38 @@
 const fs = require('fs');
 const path = require('path');
 
-// Skills root directory
-const SKILLS_ROOT = '/opt/jibo/Jibo/Skills';
+const menuEntries = require('./menu-entries');
+const skillsRootUtil = require('./skills-root');
+
+function strStartsWith(s, prefix) {
+    return (typeof s === 'string') && (s.indexOf(prefix) === 0);
+}
+
+function strEndsWith(s, suffix) {
+    if (typeof s !== 'string' || typeof suffix !== 'string') return false;
+    if (suffix.length > s.length) return false;
+    return s.indexOf(suffix, s.length - suffix.length) !== -1;
+}
+
+function strIncludes(s, needle) {
+    return (typeof s === 'string') && (s.indexOf(needle) !== -1);
+}
+
+// Optional UDP logger (Python logd). Safe fallback if unavailable.
+let robotLogger = null;
+try {
+    robotLogger = require('../be/robot-logger');
+} catch (e) {
+    robotLogger = null;
+}
+
+// Skills root directory (configurable)
+let SKILLS_ROOT = skillsRootUtil.resolveSkillsRoot();
 
 // Cache for scanned skills
 let _cachedMenuEntries = null;
+let _cachedSkillsRoot = null;
+let _cachedProvidersDir = null;
 let _submenuConfigs = {};
 let _dynamicSkillIds = new Set(); // Track dynamic skill IDs for routing
 let _beInstance = null;
@@ -41,6 +68,11 @@ function log(msg, ...args) {
     const line = '[MENU-PATCH] ' + msg + ' ' + args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
     console.log(line);
     try {
+        if (robotLogger && typeof robotLogger.raw === 'function') {
+            robotLogger.raw(line);
+        }
+    } catch (e) { }
+    try {
         fs.appendFileSync(LOG_FILE, new Date().toISOString() + ' ' + line + '\n');
     } catch (e) {}
 }
@@ -48,6 +80,11 @@ function log(msg, ...args) {
 function warn(msg, ...args) {
     const line = '[MENU-PATCH WARN] ' + msg + ' ' + args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
     console.warn(line);
+    try {
+        if (robotLogger && typeof robotLogger.raw === 'function') {
+            robotLogger.raw(line);
+        }
+    } catch (e) { }
     try {
         fs.appendFileSync(LOG_FILE, new Date().toISOString() + ' ' + line + '\n');
     } catch (e) {}
@@ -172,59 +209,37 @@ function scanSubmenuChildren(submenuDir) {
  * Scan the Skills root directory for all menu entries
  */
 function scanAllMenuEntries() {
-    if (_cachedMenuEntries) {
+    if (_cachedMenuEntries && _cachedSkillsRoot === SKILLS_ROOT) {
         log('Returning cached entries:', _cachedMenuEntries.length);
         return _cachedMenuEntries;
     }
-    
+
     log('Scanning Skills directory:', SKILLS_ROOT);
-    
     _dynamicSkillIds.clear();
-    const entries = [];
-    let children;
-    
-    // Check if directory exists
-    if (!fs.existsSync(SKILLS_ROOT)) {
-        warn('Skills directory does not exist:', SKILLS_ROOT);
-        return entries;
-    }
-    
+
+    const res = menuEntries.getMenuEntries({
+        skillsRoot: SKILLS_ROOT,
+        log: function () {
+            try { log.apply(null, arguments); } catch (e) { }
+        }
+    });
+
+    _cachedMenuEntries = res.entries || [];
+    _cachedSkillsRoot = res.skillsRoot;
+    _cachedProvidersDir = res.providersDir;
+
+    // update dynamic id set
     try {
-        children = fs.readdirSync(SKILLS_ROOT);
-        log('Found', children.length, 'items in Skills directory:', children.join(', '));
-    } catch (e) {
-        warn('Failed to read skills directory:', SKILLS_ROOT, e.message);
-        return entries;
+        if (res.dynamicSkillIds && typeof res.dynamicSkillIds.forEach === 'function') {
+            res.dynamicSkillIds.forEach(function (id) { _dynamicSkillIds.add(id); });
+        }
+    } catch (e) { }
+
+    log('Total entries found:', _cachedMenuEntries.length);
+    if (_cachedProvidersDir) {
+        log('Providers dir:', _cachedProvidersDir);
     }
-    
-    children.forEach(name => {
-        if (name.startsWith('.') || name === '@be' || name === 'node_modules') {
-            log('Skipping:', name);
-            return;
-        }
-        
-        const skillDir = path.join(SKILLS_ROOT, name);
-        if (!isDirectory(skillDir)) {
-            log('Not a directory:', name);
-            return;
-        }
-        
-        const entry = scanSkillEntry(skillDir, name);
-        if (entry) {
-            entries.push(entry);
-            log('Added entry:', entry.title, '(type:', entry.type + ')');
-        }
-    });
-    
-    // Sort by order, then alphabetically
-    entries.sort((a, b) => {
-        if (a.order !== b.order) return a.order - b.order;
-        return a.title.localeCompare(b.title);
-    });
-    
-    log('Total entries found:', entries.length);
-    _cachedMenuEntries = entries;
-    return entries;
+    return _cachedMenuEntries;
 }
 
 /**
@@ -427,7 +442,7 @@ function patchMainMenuSkill(be) {
         }
         
         // Handle dynamic submenus
-        if (skill && skill.startsWith('dynamic-submenu-')) {
+        if (skill && strStartsWith(skill, 'dynamic-submenu-')) {
             log('Showing submenu:', skill);
             const submenuConfig = _submenuConfigs[skill];
             if (submenuConfig && _jibo && _jibo.face && _jibo.face.views) {
@@ -443,11 +458,15 @@ function patchMainMenuSkill(be) {
                     if (result && result.on) {
                         result.on('select', (selection) => {
                             log('Submenu item selected:', selection);
-                            if (selection && selection.action && selection.action.data) {
-                                const destination = selection.action.data.utterance?.entities?.destination;
-                                if (destination) {
-                                    this.redirectToSkill(destination);
+                            try {
+                                if (selection && selection.action && selection.action.data && selection.action.data.utterance && selection.action.data.utterance.entities) {
+                                    const destination = selection.action.data.utterance.entities.destination;
+                                    if (destination) {
+                                        this.redirectToSkill(destination);
+                                    }
                                 }
+                            } catch (e) {
+                                warn('Submenu selection handler error:', e && e.message ? e.message : e);
                             }
                         });
                     }
@@ -459,7 +478,7 @@ function patchMainMenuSkill(be) {
         }
         
         // Handle dynamic skills (prefixed with 'dynamic:')
-        if (skill && skill.startsWith('dynamic:')) {
+        if (skill && strStartsWith(skill, 'dynamic:')) {
             const actualSkillId = skill.substring(8); // Remove 'dynamic:' prefix
             log('Launching dynamic skill:', actualSkillId);
             
@@ -530,6 +549,14 @@ function applyPatch(be) {
 function patchLoader(jibo, skillsRoot) {
     log('patchLoader called');
     _jibo = jibo;
+
+    // Allow caller to override skills root.
+    if (skillsRoot && typeof skillsRoot === 'string') {
+        SKILLS_ROOT = skillsRoot;
+    } else {
+        SKILLS_ROOT = skillsRootUtil.resolveSkillsRoot();
+    }
+    clearCache();
     
     if (!jibo) {
         warn('jibo is null/undefined');
@@ -553,7 +580,7 @@ function patchLoader(jibo, skillsRoot) {
         log('>>> jibo.loader.load called with:', resourcePath);
         
         // Check if this is loading a dynamic submenu
-        if (resourcePath && resourcePath.startsWith('dynamic-submenu-')) {
+        if (resourcePath && strStartsWith(resourcePath, 'dynamic-submenu-')) {
             const submenuConfig = _submenuConfigs[resourcePath];
             if (submenuConfig) {
                 log('Loading dynamic submenu:', resourcePath);
@@ -566,10 +593,10 @@ function patchLoader(jibo, skillsRoot) {
         
         // Check if this is the main menu - match various possible paths
         const isMainMenu = resourcePath && (
-            resourcePath.includes('main-menu-verbal.json') || 
-            resourcePath.includes('main-menu.json') ||
+            strIncludes(resourcePath, 'main-menu-verbal.json') ||
+            strIncludes(resourcePath, 'main-menu.json') ||
             resourcePath === 'resources/views/main-menu-verbal.json' ||
-            resourcePath.endsWith('main-menu-verbal.json')
+            strEndsWith(resourcePath, 'main-menu-verbal.json')
         );
         
         if (isMainMenu) {
@@ -584,12 +611,22 @@ function patchLoader(jibo, skillsRoot) {
                 }
                 
                 log('Original menu config loaded successfully');
-                log('Original button count:', config?.viewConfig?.list?.length || 0);
+                try {
+                    const origCount = (config && config.viewConfig && config.viewConfig.list && config.viewConfig.list.length) ? config.viewConfig.list.length : 0;
+                    log('Original button count:', origCount);
+                } catch (e) {
+                    log('Original button count: (unknown)');
+                }
                 
                 // Inject dynamic skills
                 const patchedConfig = injectDynamicSkills(config);
                 
-                log('Patched button count:', patchedConfig?.viewConfig?.list?.length || 0);
+                try {
+                    const patchedCount = (patchedConfig && patchedConfig.viewConfig && patchedConfig.viewConfig.list && patchedConfig.viewConfig.list.length) ? patchedConfig.viewConfig.list.length : 0;
+                    log('Patched button count:', patchedCount);
+                } catch (e) {
+                    log('Patched button count: (unknown)');
+                }
                 
                 if (callback) callback(null, patchedConfig);
             });
@@ -608,6 +645,8 @@ function patchLoader(jibo, skillsRoot) {
  */
 function clearCache() {
     _cachedMenuEntries = null;
+    _cachedSkillsRoot = null;
+    _cachedProvidersDir = null;
     _submenuConfigs = {};
     _dynamicSkillIds.clear();
 }

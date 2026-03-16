@@ -1,0 +1,13 @@
+[
+  {
+    "id": "__example__",
+    "type": "submenu",
+    "title": "Example (Entry Dir)",
+    "submenuTitle": "Example Submenu",
+    "icon": "resources/icons/settings.png",
+    "color": "teal",
+    "description": "Example submenu from @be/menu-entries.d (scans childrenDir for menuEntry.json)",
+    "order": 5,
+    "childrenDir": "TestSubMenuA"
+  }
+]

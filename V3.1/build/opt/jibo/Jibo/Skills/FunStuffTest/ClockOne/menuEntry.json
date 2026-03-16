@@ -1,0 +1,8 @@
+{
+  "type": "skill",
+  "title": "Clock One (launch jibo-tbd)",
+  "icon": "resources/icons/clock.png",
+  "color": "blue",
+  "order": 20,
+  "skillId": "jibo-tbd"
+}

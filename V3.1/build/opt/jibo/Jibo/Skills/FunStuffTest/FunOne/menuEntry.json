@@ -1,0 +1,8 @@
+{
+  "type": "skill",
+  "title": "Fun One (launch jibo-tbd)",
+  "icon": "resources/icons/fun-stuff.png",
+  "color": "orange",
+  "order": 10,
+  "skillId": "jibo-tbd"
+}

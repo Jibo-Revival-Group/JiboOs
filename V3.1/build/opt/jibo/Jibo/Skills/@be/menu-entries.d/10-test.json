@@ -1,0 +1,12 @@
+[
+	{
+		"id": "__submenu_test__",
+		"type": "submenu",
+		"title": "Test Folder",
+		"submenuTitle": "Test Submenu",
+		"icon": "resources/icons/fun-stuff.png",
+		"color": "purple",
+		"order": 1,
+		"childrenDir": "FunStuffTest"
+	}
+]

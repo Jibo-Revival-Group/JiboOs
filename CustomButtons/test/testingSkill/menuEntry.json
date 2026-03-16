@@ -1,6 +1,0 @@
-{
-  "label": "AAAAA",
-  "icon": "core://resources/actionIcons/clock.png",
-  "colors": "blue",
-  "skillId": "@be/clock"
-}
