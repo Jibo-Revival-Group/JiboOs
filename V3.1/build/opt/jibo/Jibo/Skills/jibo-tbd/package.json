@@ -1,6 +1,6 @@
 {
   "name": "jibo-tbd",
-  "version": "3.1.0 InDev",
+  "version": "3.3.0 InDev",
   "description": "Jibo full-stack release version",
   "main": "index.js",
   "scripts": {
