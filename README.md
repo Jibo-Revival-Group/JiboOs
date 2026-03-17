@@ -3,7 +3,7 @@
 - - -
 Artwork by : Pou@Our discord
 
-![Art Work by pou](https://cdn.discordapp.com/attachments/1465002609138995310/1483233887277678592/421B0D91-9570-4D6B-8FDB-62C8E4A30067.png?ex=69b9d8b3&is=69b88733&hm=7e4f24fac21f8e8939d0f1603884f77225ca84f70570d5ac879815c1ae618439& "Art Work by pou")
+![Art Work by pou](https://cdn.discordapp.com/attachments/1465002609138995310/1483266689624969257/2FA5DEFB-A77C-4CAA-A0AB-783AE480B976.png?ex=69b9f740&is=69b8a5c0&hm=2b28040f911b577c935c30764ec59744e161803cfa84cbc13236b8555b958649& "Art Work by pou")
 
 - - -
 
