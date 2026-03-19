@@ -1,8 +1,27 @@
 "use strict";
 const jibo = require('jibo');
 
+let rlog = null;
+try {
+    rlog = require('./robot-logger');
+} catch (e) {
+    // ignore
+}
+
 exports.postInit = function (err) {
     this.log.debug('postInit !!');
+
+    try {
+        if (rlog && typeof rlog.raw === 'function') {
+            rlog.raw('[BE] postInit starting');
+        }
+        if (rlog) {
+            rlog.info('be', 'postInit starting');
+        }
+    } catch (e) {
+        // ignore
+    }
+
     if (err) {
         this.log.error(err);
         this.initDoneCallback(err);
@@ -33,6 +52,31 @@ exports.postInit = function (err) {
     }
     catch (e) {
         this.log.warn('Dynamic skills patch failed (non-fatal):', e.message || e);
+    }
+
+    // Optional: AI Bridge (modular; can run models off-robot for now)
+    try {
+        if (rlog && typeof rlog.raw === 'function') {
+            rlog.raw('[BE] initializing AI bridge');
+        }
+        require('./ai-bridge').initAIBridge(this, jibo);
+        this.log.info('AI bridge initialized');
+        if (rlog && typeof rlog.raw === 'function') {
+            rlog.raw('[BE] AI bridge initialized');
+        }
+    }
+    catch (e) {
+        this.log.warn('AI bridge init failed (non-fatal):', e.message || e);
+        try {
+            if (rlog && typeof rlog.raw === 'function') {
+                rlog.raw('[BE] AI bridge init failed: ' + String(e && (e.stack || e.message || e)));
+            }
+            if (rlog) {
+                rlog.warn('be', 'ai bridge init failed', { err: String(e && (e.stack || e.message || e)) });
+            }
+        } catch (e2) {
+            // ignore
+        }
     }
     
     jibo.face.views.changeView({ removeAll: true, leaveEmpty: true }, () => {
