@@ -95,7 +95,7 @@
                             "arguments": ["-c","/usr/local/etc/jibo-asr-service.json"],
                             "environment": {},
                             "directory": "",
-                            "enabled":false
+                            "enabled":true
                         },
                         "certification": {
                             "enabled": false
