@@ -1,0 +1,31 @@
+{
+  "enabled": true,
+  "mode": "TEXT",
+  "serverBaseUrl": "http://192.168.1.28:8020",
+
+  "recordSeconds": 5,
+  "useDumpStateAudio": true,
+
+  "useAsrServiceStt": true,
+  "asrServiceHost": "127.0.0.1",
+  "asrServicePort": 8088,
+  "asrAudioSourceId": "alsa1",
+  "asrTimeoutMs": 15000,
+  "asrServiceDebugWs": false,
+  "asrAutoStart": true,
+
+  "wakeupChitchatPhrases": [
+    "hello",
+    "howdy",
+    "hi",
+    "hey",
+    "look what i found",
+    "nice to see you",
+    "good morning",
+    "good afternoon",
+    "good evening"
+  ],
+
+  "followupEnabled": true,
+  "followupDelayMs": 250
+}

@@ -72,6 +72,61 @@ try {
 	WsLib = null;
 }
 
+function escapeRegExp(s) {
+	return String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripKnownEdgePhrases(text, phrases) {
+	// Remove known "Jibo wake chitchat" phrases from the start/end.
+	// This helps avoid TTS bleed-through becoming the user's prompt.
+	try {
+		var t = String(text || "");
+		if (!t) return "";
+		phrases = phrases && phrases.length ? phrases : [];
+		for (var pass = 0; pass < 2; pass += 1) {
+			for (var i = 0; i < phrases.length; i += 1) {
+				var p = String(phrases[i] || "").trim();
+				if (!p) continue;
+				var startRe = new RegExp("^\\s*" + escapeRegExp(p) + "[\\s,!.?;:]*", "i");
+				var endRe = new RegExp("[\\s,!.?;:]*" + escapeRegExp(p) + "\\s*$", "i");
+				t = t.replace(startRe, "");
+				t = t.replace(endRe, "");
+			}
+			t = t.replace(/^\s+|\s+$/g, "");
+		}
+		return t;
+	} catch (e) {
+		return String(text || "");
+	}
+}
+
+function isChitchatOnly(text, phrases) {
+	try {
+		var t = String(text || "").trim().toLowerCase();
+		if (!t) return true;
+		phrases = phrases && phrases.length ? phrases : [];
+		for (var i = 0; i < phrases.length; i += 1) {
+			var p = String(phrases[i] || "").trim().toLowerCase();
+			if (!p) continue;
+			if (t === p) return true;
+		}
+		return false;
+	} catch (e) {
+		return false;
+	}
+}
+
+function endsWithQuestion(text) {
+	try {
+		var t = String(text || "").replace(/\s+/g, " ").trim();
+		if (!t) return false;
+		// Consider "?" at end (optionally followed by quotes).
+		return /\?\s*["']?$/.test(t);
+	} catch (e) {
+		return false;
+	}
+}
+
 function httpJsonPost(urlString, payload, timeoutMs) {
 	timeoutMs = typeof timeoutMs === "number" ? timeoutMs : 15000;
 
@@ -994,6 +1049,8 @@ function AIBridge(skill, jibo) {
 	this.skill = skill;
 	this.jibo = jibo;
 
+	this.configPath = "/opt/jibo/Jibo/Skills/@be/be/be/ai-bridge-config.json";
+
 	this.enabled = true;
 	// Default to TEXT because the built-in ASR pipeline already owns the mic
 	// on many builds; AUDIO/arecord often fails with "Device or resource busy".
@@ -1016,6 +1073,17 @@ function AIBridge(skill, jibo) {
 	this.asrTimeoutMs = 15000;
 	this.asrServiceDebugWs = false;
 	this._asrServiceInFlight = false;
+	this.asrExecutable = "/usr/local/bin/jibo-asr-service";
+	this.asrLocalConfigPath = "/opt/jibo/Jibo/Skills/@be/be/be/jibo-asr-service.local.json";
+	this.asrSystemConfigPath = "/usr/local/etc/jibo-asr-service.json";
+	this.asrAutoStart = true;
+	this._asrSpawnAttempted = false;
+	// Filter for common wake-up phrases Jibo says (to avoid self-prompting).
+	this.wakeupChitchatPhrases = ["hello", "howdy", "hi", "hey", "look what i found", "nice to see you", "good morning", "good afternoon", "good evening"];
+	// Follow-up mode: if our AI reply ends with '?', listen once more automatically.
+	this.followupEnabled = true;
+	this.followupDelayMs = 250; // after TTS completes
+	this._followupTurnsLeft = 0;
 
 	this._inFlight = false;
 	this._lastHJAt = 0;
@@ -1039,6 +1107,128 @@ function AIBridge(skill, jibo) {
 		return self._handleTurnResult(data, "localTurnResult");
 	};
 }
+
+AIBridge.prototype._loadConfig = function () {
+	var self = this;
+	try {
+		var p = String(self.configPath || "").trim();
+		if (!p) return;
+		var raw = fs.readFileSync(p, "utf8");
+		if (!raw) return;
+		var cfg = JSON.parse(raw);
+		if (!cfg || typeof cfg !== "object") return;
+
+		if (typeof cfg.enabled === "boolean") self.enabled = cfg.enabled;
+		if (typeof cfg.mode === "string" && (cfg.mode === InputMode.TEXT || cfg.mode === InputMode.AUDIO)) self.mode = cfg.mode;
+		if (typeof cfg.serverBaseUrl === "string") {
+			var normalized = normalizeServerBaseUrl(cfg.serverBaseUrl);
+			if (normalized) self.serverBaseUrl = normalized;
+		}
+		if (typeof cfg.recordSeconds === "number") self.recordSeconds = Math.max(1, Math.min(15, Math.floor(cfg.recordSeconds)));
+		if (typeof cfg.useDumpStateAudio === "boolean") self.useDumpStateAudio = cfg.useDumpStateAudio;
+		if (typeof cfg.useAsrServiceStt === "boolean") self.useAsrServiceStt = cfg.useAsrServiceStt;
+		if (typeof cfg.asrServiceHost === "string") self.asrServiceHost = cfg.asrServiceHost;
+		if (typeof cfg.asrServicePort === "number") self.asrServicePort = cfg.asrServicePort;
+		if (typeof cfg.asrAudioSourceId === "string") self.asrAudioSourceId = cfg.asrAudioSourceId;
+		if (typeof cfg.asrTimeoutMs === "number") self.asrTimeoutMs = Math.max(2000, Math.min(60000, Math.floor(cfg.asrTimeoutMs)));
+		if (typeof cfg.asrServiceDebugWs === "boolean") self.asrServiceDebugWs = cfg.asrServiceDebugWs;
+		if (typeof cfg.asrAutoStart === "boolean") self.asrAutoStart = cfg.asrAutoStart;
+		if (typeof cfg.followupEnabled === "boolean") self.followupEnabled = cfg.followupEnabled;
+		if (typeof cfg.followupDelayMs === "number") self.followupDelayMs = Math.max(0, Math.min(5000, Math.floor(cfg.followupDelayMs)));
+		if (cfg.wakeupChitchatPhrases && cfg.wakeupChitchatPhrases.length) self.wakeupChitchatPhrases = cfg.wakeupChitchatPhrases;
+
+		if (rlog) {
+			rlog.info("ai-bridge", "loaded config", {
+				path: p,
+				enabled: self.enabled,
+				mode: self.mode,
+				url: self.serverBaseUrl,
+				useAsrServiceStt: self.useAsrServiceStt,
+			});
+		}
+	} catch (e) {
+		if (rlog) {
+			rlog.warn("ai-bridge", "config load failed", { err: String(e && (e.stack || e.message || e)), path: String(self.configPath || "") });
+		}
+	}
+};
+
+AIBridge.prototype._ensureAsrServiceRunning = function () {
+	var self = this;
+	if (!self.asrAutoStart) return Promise.resolve();
+	var host = String(self.asrServiceHost || "127.0.0.1");
+	var port = typeof self.asrServicePort === "number" ? self.asrServicePort : Number(self.asrServicePort) || 8088;
+
+	var tryConnect = function (ms) {
+		ms = typeof ms === "number" ? ms : 350;
+		return new Promise(function (resolve, reject) {
+			var sock = net.connect({ host: host, port: port });
+			var done = false;
+			var timer = setTimeout(function () {
+				if (done) return;
+				done = true;
+				try {
+					sock.destroy();
+				} catch (e) {
+					// ignore
+				}
+				reject(new Error("asr port timeout"));
+			}, ms);
+			sock.on("connect", function () {
+				if (done) return;
+				done = true;
+				clearTimeout(timer);
+				try {
+					sock.end();
+				} catch (e) {
+					// ignore
+				}
+				resolve();
+			});
+			sock.on("error", function (e) {
+				if (done) return;
+				done = true;
+				clearTimeout(timer);
+				reject(e);
+			});
+		});
+	};
+
+	return tryConnect(250)
+		.catch(function () {
+			if (self._asrSpawnAttempted) return;
+			self._asrSpawnAttempted = true;
+			var exe = String(self.asrExecutable || "");
+			if (!exe) return;
+			var cfgPath = self.asrSystemConfigPath;
+			try {
+				var st = fs.statSync(self.asrLocalConfigPath);
+				if (st && st.isFile && st.isFile()) cfgPath = self.asrLocalConfigPath;
+			} catch (e) {
+				// ignore
+			}
+			try {
+				var child = spawn(exe, ["-c", String(cfgPath)], { stdio: ["ignore", "ignore", "ignore"], detached: true });
+				child.unref && child.unref();
+				if (rlog) {
+					rlog.warn("ai-bridge", "attempted to start asr-service", { exe: exe, cfg: String(cfgPath) });
+				}
+			} catch (e2) {
+				if (rlog) {
+					rlog.warn("ai-bridge", "failed to spawn asr-service", { err: String(e2 && (e2.stack || e2.message || e2)) });
+				}
+			}
+			return new Promise(function (resolve) {
+				setTimeout(resolve, 450);
+			});
+		})
+		.then(function () {
+			return tryConnect(350);
+		})
+		.catch(function () {
+			// ignore; normal if system-manager manages the service.
+		});
+};
 
 AIBridge.prototype._captureTextViaAsrService = function (source) {
 	var self = this;
@@ -1123,15 +1313,35 @@ AIBridge.prototype._captureTextViaAsrService = function (source) {
 				var utterances = evt.utterances || evt.Utterances || (evt.payload && (evt.payload.utterances || evt.payload.Utterances));
 				var best = pickBestAsrUtterance(utterances);
 				if (!best || !String(best).trim()) return;
+				var rawText = String(best);
+				var cleaned = stripKnownEdgePhrases(rawText, self.wakeupChitchatPhrases);
+				if (cleaned !== rawText && rlog) {
+					rlog.info("ai-bridge", "asr-service sanitized text", {
+						raw: rawText.slice(0, 160),
+						clean: cleaned.slice(0, 160),
+						source: source || "asr-service",
+					});
+				}
+				cleaned = String(cleaned || "").trim();
+				if (!cleaned) return;
+				if (isChitchatOnly(cleaned, self.wakeupChitchatPhrases)) {
+					// Keep listening; this is probably Jibo's own wake chatter.
+					if (rlog) {
+						rlog.warn("ai-bridge", "ignored wake chitchat transcript", { text: cleaned.slice(0, 80), source: source || "asr-service" });
+					}
+					return;
+				}
 				resolved = true;
 				clearTimeout(timer);
-				resolve(String(best));
+				resolve(String(cleaned));
 			});
 		});
 	};
 
 	var t0 = Date.now();
-	return connectWebSocketText(wsUrl, 4000)
+	return self._ensureAsrServiceRunning().then(function () {
+		return connectWebSocketText(wsUrl, 4000);
+	})
 		.then(function (ws) {
 			wsClient = ws;
 			return httpJsonPostRaw(baseHttp + "/asr_simple_interface", startPayload, 6000);
@@ -2053,6 +2263,11 @@ AIBridge.prototype.setupTunables = function () {
 
 AIBridge.prototype.start = function () {
 		try {
+			this._loadConfig();
+		} catch (e0) {
+			// ignore
+		}
+		try {
 			this.setupTunables();
 		} catch (e) {
 			if (rlog && typeof rlog.raw === "function") {
@@ -2279,18 +2494,41 @@ AIBridge.prototype._sendText = function (text, source) {
 			if (rlog) {
 				rlog.info("ai-bridge", "text request complete", { ms: Date.now() - t0, ok: !!(resp && resp.reply) });
 			}
-			if (resp && resp.reply) {
-				return self._speak(resp.reply);
-			}
+			var reply = resp && resp.reply ? String(resp.reply) : "";
+			if (!reply) return { reply: "" };
+			return self._speak(reply).then(function () {
+				return { reply: reply };
+			});
 		})
 		.catch(function (e) {
 			self.skill.log && self.skill.log.warn && self.skill.log.warn("AI Bridge text mode error", e && (e.stack || e.message || e));
 			if (rlog) {
 				rlog.warn("ai-bridge", "text mode error", { err: String(e && (e.stack || e.message || e)) });
 			}
+			return { reply: "" };
 		})
-		.then(function () {
+		.then(function (res) {
+			// Release in-flight before any follow-up listening.
 			self._inFlight = false;
+			var reply = res && res.reply ? String(res.reply) : "";
+			if (!reply) return;
+			if (!self.followupEnabled) return;
+			if (!self.useAsrServiceStt) return;
+			if (!endsWithQuestion(reply)) return;
+			if (self._followupTurnsLeft > 0) return;
+			self._followupTurnsLeft = 1;
+			var delay = typeof self.followupDelayMs === "number" ? self.followupDelayMs : 250;
+			setTimeout(function () {
+				// Start one follow-up listen. If it fails, just drop it.
+				self
+					._captureTextViaAsrService("followup")
+					.then(function () {
+						self._followupTurnsLeft = 0;
+					})
+					.catch(function () {
+						self._followupTurnsLeft = 0;
+					});
+			}, Math.max(0, delay));
 		});
 };
 
