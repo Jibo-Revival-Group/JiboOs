@@ -16,9 +16,9 @@
         "proactive_url": "/v1/proactive",
         "listen_url": "/v1/listen",
         "listen_language": "en-US",
-        "xxx_override": {
+        "override": {
             "hub_port": 9000,
-            "hub_hostname": "172.24.84.137",
+            "hub_hostname": "192.168.1.28",
             "entrypoint_hostname": "dev-entrypoint.jibo.com"
         },
         "region-settings": {

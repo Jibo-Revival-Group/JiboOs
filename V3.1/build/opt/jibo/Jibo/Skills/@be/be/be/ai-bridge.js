@@ -41,6 +41,16 @@ try {
 	// ignore
 }
 
+// Optional: used to build proper ListenResult objects for synthetic TURN_RESULT.
+// This matters because MIM/Flow code often reads `.intent`/`.entities` from the
+// ListenResult instance (not from raw `{asr,nlu}` JSON).
+var jetstreamClientLib = null;
+try {
+	jetstreamClientLib = require("@jibo/jetstream-client");
+} catch (e) {
+	jetstreamClientLib = null;
+}
+
 // Many builds already have Tunables under the "Jibo Embodied Dialog" window.
 // Keeping AI bridge controls there makes them easier to find.
 var WIN = "Jibo Embodied Dialog";
@@ -125,6 +135,40 @@ function endsWithQuestion(text) {
 	} catch (e) {
 		return false;
 	}
+}
+
+function buildJetstreamListenResult(text, nlu) {
+	// Best-effort: return a jetstream-client ListenResult instance if available.
+	// Fallback: return a plain object that still exposes intent/entities/text.
+	var t = String(text || "");
+	var asr = { text: t, confidence: 1 };
+	var safeNlu = null;
+	try {
+		if (nlu) {
+			safeNlu = {
+				rules: (nlu.rules && nlu.rules.slice) ? nlu.rules.slice(0) : [],
+				intent: String(nlu.intent || ""),
+				entities: nlu.entities || {},
+			};
+			if (nlu.external) safeNlu.external = nlu.external;
+		}
+	} catch (e) {
+		safeNlu = null;
+	}
+	try {
+		if (jetstreamClientLib && jetstreamClientLib.types && typeof jetstreamClientLib.types.ListenResult === "function") {
+			return new jetstreamClientLib.types.ListenResult(asr, safeNlu || undefined, undefined);
+		}
+	} catch (e2) {
+		// ignore
+	}
+	return {
+		asr: asr,
+		nlu: safeNlu || { rules: [], intent: "", entities: {} },
+		text: t,
+		intent: safeNlu ? safeNlu.intent : "",
+		entities: safeNlu ? safeNlu.entities : {},
+	};
 }
 
 function httpJsonPost(urlString, payload, timeoutMs) {
@@ -1080,6 +1124,35 @@ function AIBridge(skill, jibo) {
 	this._asrSpawnAttempted = false;
 	// Filter for common wake-up phrases Jibo says (to avoid self-prompting).
 	this.wakeupChitchatPhrases = ["hello", "howdy", "hi", "hey", "look what i found", "nice to see you", "good morning", "good afternoon", "good evening"];
+	// Try to suppress built-in wake greetings while we are capturing audio.
+	this.suppressWakeGreetings = true;
+
+	// Offline fallback for the *platform* speech pipeline (fixes other skills).
+	// When cloud ASR/NLU is broken, we can capture text via jibo-asr-service and
+	// emit a synthetic turn result back into jibo.jetstream.events.
+	this.jetstreamOfflineFallbackEnabled = true;
+	this.jetstreamInjectOnHjHeard = true;
+
+	// Avoid interfering with non-AI skills: only forward to the AI server when
+	// we are in an allowed skill context.
+	this.aiForwardingOnlyAllowedSkills = true;
+	this.aiForwardingAllowedSkills = ["@be/main-menu", "@be/idle"];
+	this._currentSkill = "";
+	this._lastLocalTurnStartedAt = 0;
+	this._lastLocalTurnResultAt = 0;
+	this._localFallbackTimer = null;
+	this._localFallbackInFlight = false;
+	// Track in-flight local turn requests so we can force-complete them with
+	// LocalTurnRequest.update() when cloud listening is unavailable.
+	this._jetstreamStartLocalTurnWrapped = false;
+	this._jetstreamStartLocalTurnOrig = null;
+	this._trackedLocalTurns = [];
+	this._trackedLocalTurnsMax = 8;
+	this._trackedLocalTurnsMaxAgeMs = 30000;
+	// localTurnStarted emits a requestID; keep a tiny pending map to bridge the
+	// race where the event arrives before startLocalTurn() resolves.
+	this._pendingLocalTurnStartedById = {};
+	this._pendingLocalTurnStartedMaxAgeMs = 5000;
 	// Follow-up mode: if our AI reply ends with '?', listen once more automatically.
 	this.followupEnabled = true;
 	this.followupDelayMs = 250; // after TTS completes
@@ -1106,7 +1179,543 @@ function AIBridge(skill, jibo) {
 	this._onLocalTurnResult = function (data) {
 		return self._handleTurnResult(data, "localTurnResult");
 	};
+	this._onLocalTurnStarted = function (requestId) {
+		return self._handleLocalTurnStarted(requestId);
+	};
 }
+
+AIBridge.prototype._handleLocalTurnStarted = function (requestId) {
+	var self = this;
+	try {
+		var startedAtNow = Date.now();
+		self._lastLocalTurnStartedAt = startedAtNow;
+		var reqId = requestId != null ? String(requestId || "") : "";
+		if (reqId) {
+			self._notePendingLocalTurnStarted(reqId, startedAtNow);
+		}
+		if (!self.enabled) return;
+		if (!self.useAsrServiceStt) return;
+		if (!self.jetstreamOfflineFallbackEnabled) return;
+		// Only do fast fallback when we're *not* in AI-forwarding contexts.
+		if (self._isAiForwardingAllowed()) return;
+		if (self._localFallbackInFlight) return;
+		if (self._localFallbackTimer) {
+			clearTimeout(self._localFallbackTimer);
+			self._localFallbackTimer = null;
+		}
+		// Bind this fallback attempt to the most recent tracked local turn so that
+		// rapid cancel/restart loops don't mis-associate our update.
+		var entryAtStart = reqId ? self._getTrackedLocalTurnEntryById(reqId) : null;
+		if (!entryAtStart) entryAtStart = self._getLatestTrackedLocalTurnEntry();
+		var startedAt = startedAtNow;
+		self._localFallbackTimer = setTimeout(function () {
+			self._localFallbackTimer = null;
+			// If we've already received a local result after this start, bail.
+			if (self._lastLocalTurnResultAt && self._lastLocalTurnResultAt >= startedAt) return;
+			if (self._localFallbackInFlight) return;
+			self._localFallbackInFlight = true;
+			self
+				._asrServiceSttOnce("jetstreamLocalTurn")
+				.then(function (text) {
+					text = String(text || "").trim();
+					if (!text) return;
+					text = normalizeHotwordText(text);
+					if (!text) return;
+					var localText = normalizeLocalTurnText(text);
+					if (!localText) return;
+					var nlu = null;
+					try {
+						nlu = deriveNluFromText(localText);
+					} catch (e0) {
+						nlu = null;
+					}
+					var asrOrNlu = localText;
+					// If we have a known rule mapping, prefer NLU update so dialog code
+					// that consumes data.result.nlu can proceed even without cloud NLU.
+					if (nlu && nlu.rules && nlu.rules.length) {
+						asrOrNlu = nlu;
+					}
+					var meta = {
+						source: "ai-bridge:asr-service",
+						path: "localTurnStarted",
+						text: localText,
+						rules: nlu && nlu.rules ? nlu.rules.slice(0, 8) : [],
+						requestId: reqId,
+					};
+					return self._updateAndMaybeForceCompleteLocalTurnEntry(entryAtStart, asrOrNlu, localText, nlu, meta).then(function (updated) {
+						if (updated) return;
+						if (reqId) {
+							return self._updateAndMaybeForceCompleteLocalTurnById(reqId, asrOrNlu, localText, nlu, {
+								source: "ai-bridge:asr-service",
+								path: "localTurnStarted:retryById",
+								text: localText,
+								rules: nlu && nlu.rules ? nlu.rules.slice(0, 8) : [],
+								requestId: reqId,
+							}).then(function (updatedById) {
+								if (updatedById) return;
+								return self._updateAndMaybeForceCompleteLatestLocalTurnRequest(asrOrNlu, localText, nlu, {
+									source: "ai-bridge:asr-service",
+									path: "localTurnStarted:retryLatest",
+									text: localText,
+									rules: nlu && nlu.rules ? nlu.rules.slice(0, 8) : [],
+									requestId: reqId,
+								}).then(function (updated2) {
+									if (updated2) return;
+									// Last-resort: emit to jetstream events (less reliable for local-turn flows)
+									self._emitSyntheticTurnResult("localTurnResult", localText);
+								});
+							});
+						}
+						return self._updateAndMaybeForceCompleteLatestLocalTurnRequest(asrOrNlu, localText, nlu, {
+							source: "ai-bridge:asr-service",
+							path: "localTurnStarted:retryLatest",
+							text: localText,
+							rules: nlu && nlu.rules ? nlu.rules.slice(0, 8) : [],
+							requestId: reqId,
+						}).then(function (updated2) {
+							if (updated2) return;
+							// Fallback for flows that watch events rather than LocalTurnRequest.promise.
+							self._emitSyntheticTurnResult("localTurnResult", localText);
+						});
+					});
+				})
+				.catch(function () {
+					// ignore
+				})
+				.then(function () {
+					self._localFallbackInFlight = false;
+				});
+		}, 150);
+	} catch (e) {
+		// ignore
+	}
+};
+
+AIBridge.prototype._notePendingLocalTurnStarted = function (requestId, startedAt) {
+	var self = this;
+	try {
+		var id = String(requestId || "");
+		if (!id) return;
+		if (!self._pendingLocalTurnStartedById) self._pendingLocalTurnStartedById = {};
+		var prev = self._pendingLocalTurnStartedById[id];
+		self._pendingLocalTurnStartedById[id] = {
+			startedAt: startedAt || Date.now(),
+			handled: prev && prev.handled ? true : false,
+		};
+		self._prunePendingLocalTurnStarted();
+	} catch (e) {
+		// ignore
+	}
+};
+
+AIBridge.prototype._markPendingLocalTurnStartedHandled = function (requestId) {
+	var self = this;
+	try {
+		var id = String(requestId || "");
+		if (!id) return;
+		var p = self._pendingLocalTurnStartedById && self._pendingLocalTurnStartedById[id];
+		if (p) p.handled = true;
+	} catch (e) {
+		// ignore
+	}
+};
+
+AIBridge.prototype._prunePendingLocalTurnStarted = function () {
+	var self = this;
+	try {
+		var m = self._pendingLocalTurnStartedById;
+		if (!m) return;
+		var now = Date.now();
+		var maxAge = typeof self._pendingLocalTurnStartedMaxAgeMs === "number" ? self._pendingLocalTurnStartedMaxAgeMs : 5000;
+		Object.keys(m).forEach(function (k) {
+			var v = m[k];
+			if (!v || !v.startedAt || now - v.startedAt > maxAge) {
+				delete m[k];
+			}
+		});
+	} catch (e) {
+		// ignore
+	}
+};
+
+AIBridge.prototype._getTrackedLocalTurnEntryById = function (requestId) {
+	var self = this;
+	try {
+		var id = String(requestId || "");
+		if (!id) return null;
+		self._pruneTrackedLocalTurns();
+		var arr = self._trackedLocalTurns || [];
+		for (var i = arr.length - 1; i >= 0; i -= 1) {
+			var e = arr[i];
+			if (!e || e.done) continue;
+			try {
+				if (e.requestId && String(e.requestId) === id) return e;
+				if (e.req && e.req.id && String(e.req.id) === id) return e;
+			} catch (e0) {
+				// ignore
+			}
+		}
+		return null;
+	} catch (e) {
+		return null;
+	}
+};
+
+AIBridge.prototype._getReqFromEntry = function (entry, timeoutMs) {
+	try {
+		timeoutMs = typeof timeoutMs === "number" ? timeoutMs : 650;
+		if (!entry) return Promise.resolve(null);
+		if (entry.req) return Promise.resolve(entry.req);
+		if (entry.startPromise && typeof entry.startPromise.then === "function") {
+			return Promise.race([
+				entry.startPromise,
+				new Promise(function (resolve) {
+					setTimeout(function () {
+						resolve(null);
+					}, timeoutMs);
+				}),
+			]);
+		}
+		return Promise.resolve(null);
+	} catch (e) {
+		return Promise.resolve(null);
+	}
+};
+
+AIBridge.prototype._forceCompleteLocalTurnReqIfStillActive = function (entry, req, localText, nlu, meta) {
+	var self = this;
+	try {
+		if (!entry || !req) return;
+		setTimeout(function () {
+			try {
+				if (entry.done) return;
+				if (req.status && String(req.status) !== "ACTIVE") return;
+				if (!req.events || typeof req.events.emit !== "function") return;
+				var asrText = String(localText || "").trim();
+				if (!asrText) return;
+				var nluObj = nlu;
+				if (!nluObj) {
+					try {
+						nluObj = deriveNluFromText(asrText);
+					} catch (e0) {
+						nluObj = null;
+					}
+				}
+				if (!nluObj || typeof nluObj !== "object") {
+					nluObj = { rules: [], intent: "", entities: {} };
+				}
+				var listenResult = buildJetstreamListenResult(asrText, nluObj);
+				var eventData = {
+					type: "TURN_RESULT",
+					data: {
+						status: "SUCCEEDED",
+						global: false,
+						result: listenResult,
+						transID: meta && meta.transID ? String(meta.transID) : undefined,
+					},
+				};
+				if (rlog) {
+					rlog.warn("ai-bridge", "force-completing local turn (synthetic TURN_RESULT)", {
+						id: req && req.id ? String(req.id) : "",
+						text: asrText.slice(0, 80),
+						rules: nluObj && nluObj.rules ? nluObj.rules.slice(0, 8) : [],
+						path: meta && meta.path ? meta.path : "",
+					});
+				}
+				req.events.emit(eventData);
+				entry.done = true;
+			} catch (e2) {
+				// ignore
+			}
+		}, 750);
+	} catch (e) {
+		// ignore
+	}
+};
+
+AIBridge.prototype._updateAndMaybeForceCompleteLocalTurnEntry = function (entry, asrOrNlu, localText, nlu, meta) {
+	var self = this;
+	try {
+		if (!entry) return Promise.resolve(false);
+		// Mark pending handled for this specific request ID if present.
+		try {
+			if (meta && meta.requestId) self._markPendingLocalTurnStartedHandled(String(meta.requestId));
+		} catch (e0) {
+			// ignore
+		}
+		return self._tryUpdateLocalTurnEntry(entry, asrOrNlu, meta).then(function (updated) {
+			if (!updated) return false;
+			return self._getReqFromEntry(entry, 650).then(function (req) {
+				if (!req) return true;
+				self._forceCompleteLocalTurnReqIfStillActive(entry, req, localText, nlu, meta);
+				return true;
+			});
+		});
+	} catch (e) {
+		return Promise.resolve(false);
+	}
+};
+
+AIBridge.prototype._updateAndMaybeForceCompleteLocalTurnById = function (requestId, asrOrNlu, localText, nlu, meta) {
+	var self = this;
+	try {
+		var entry = self._getTrackedLocalTurnEntryById(requestId);
+		if (!entry) return Promise.resolve(false);
+		return self._updateAndMaybeForceCompleteLocalTurnEntry(entry, asrOrNlu, localText, nlu, meta);
+	} catch (e) {
+		return Promise.resolve(false);
+	}
+};
+
+AIBridge.prototype._updateAndMaybeForceCompleteLatestLocalTurnRequest = function (asrOrNlu, localText, nlu, meta) {
+	var self = this;
+	try {
+		var entry = self._getLatestTrackedLocalTurnEntry();
+		if (!entry) return Promise.resolve(false);
+		return self._updateAndMaybeForceCompleteLocalTurnEntry(entry, asrOrNlu, localText, nlu, meta);
+	} catch (e) {
+		return Promise.resolve(false);
+	}
+};
+
+AIBridge.prototype._tryUpdateLocalTurnEntry = function (entry, asrOrNlu, meta) {
+	var self = this;
+	try {
+		if (!entry) return Promise.resolve(false);
+		if (!asrOrNlu) return Promise.resolve(false);
+		self._pruneTrackedLocalTurns();
+
+		var getReq = function () {
+			if (entry.req) return Promise.resolve(entry.req);
+			if (entry.startPromise && typeof entry.startPromise.then === "function") {
+				return Promise.race([
+					entry.startPromise,
+					new Promise(function (resolve) {
+						setTimeout(function () {
+							resolve(null);
+						}, 650);
+					}),
+				]);
+			}
+			return Promise.resolve(null);
+		};
+
+		return getReq().then(function (req) {
+			if (!req || typeof req.update !== "function") return false;
+			try {
+				if (req.status && String(req.status) !== "ACTIVE") return false;
+			} catch (e) {
+				// ignore
+			}
+			var previewText = "";
+			try {
+				previewText = typeof asrOrNlu === "string" ? String(asrOrNlu) : String((meta && meta.text) || "");
+			} catch (e2) {
+				previewText = "";
+			}
+			if (rlog) {
+				rlog.info("ai-bridge", "updating local turn request", {
+					id: req && req.id ? String(req.id) : "",
+					mode: typeof asrOrNlu === "string" ? "ASR" : "NLU",
+					text: String(previewText || "").slice(0, 80),
+					rules: meta && meta.rules ? meta.rules : [],
+				});
+			}
+			return Promise.resolve(req.update(asrOrNlu, meta)).then(function () {
+				return true;
+			});
+		});
+	} catch (e) {
+		return Promise.resolve(false);
+	}
+};
+
+AIBridge.prototype._installJetstreamStartLocalTurnHook = function () {
+	var self = this;
+	try {
+		if (self._jetstreamStartLocalTurnWrapped) return;
+		var js = self.jibo && self.jibo.jetstream;
+		if (!js) return;
+		var orig = js.startLocalTurn;
+		if (typeof orig !== "function") return;
+		self._jetstreamStartLocalTurnOrig = orig;
+		js.startLocalTurn = function () {
+			var callAt = Date.now();
+			var skillAtStart = String(self._currentSkill || "");
+			var ret = orig.apply(js, arguments);
+			try {
+				self._trackLocalTurnRequest(ret, { callAt: callAt, skill: skillAtStart });
+			} catch (e) {
+				// ignore
+			}
+			return ret;
+		};
+		self._jetstreamStartLocalTurnWrapped = true;
+		if (rlog) {
+			rlog.info("ai-bridge", "wrapped jetstream.startLocalTurn", {});
+		}
+	} catch (e) {
+		if (rlog) {
+			rlog.warn("ai-bridge", "failed to wrap jetstream.startLocalTurn", { err: String(e && (e.stack || e.message || e)) });
+		}
+	}
+};
+
+AIBridge.prototype._trackLocalTurnRequest = function (promiseOrReq, meta) {
+	var self = this;
+	try {
+		if (!self._trackedLocalTurns) self._trackedLocalTurns = [];
+		self._pruneTrackedLocalTurns();
+		var entry = {
+			callAt: (meta && meta.callAt) || Date.now(),
+			skill: (meta && meta.skill) || "",
+			req: null,
+			startPromise: null,
+			done: false,
+		};
+		self._trackedLocalTurns.push(entry);
+		if (self._trackedLocalTurns.length > self._trackedLocalTurnsMax) {
+			self._trackedLocalTurns.splice(0, self._trackedLocalTurns.length - self._trackedLocalTurnsMax);
+		}
+
+		var bindReq = function (req) {
+			entry.req = req;
+			try {
+				entry.requestId = req && req.id ? String(req.id) : entry.requestId;
+			} catch (eId) {
+				// ignore
+			}
+			try {
+				if (rlog) {
+					rlog.debug("ai-bridge", "tracked local turn request", { id: req && req.id ? String(req.id) : "", skill: entry.skill });
+				}
+			} catch (e) {
+				// ignore
+			}
+			// If localTurnStarted raced ahead of startLocalTurn() resolution, we may
+			// have missed the fallback for this exact request. Kick it now (best-effort).
+			try {
+				self._prunePendingLocalTurnStarted();
+				var rid = req && req.id ? String(req.id) : "";
+				var pending = rid && self._pendingLocalTurnStartedById ? self._pendingLocalTurnStartedById[rid] : null;
+				if (pending && !pending.handled) {
+					pending.handled = true;
+					// Call handler with the specific requestId so we update the right turn.
+					self._handleLocalTurnStarted(rid);
+				}
+			} catch (eKick) {
+				// ignore
+			}
+			try {
+				if (req && req.promise && typeof req.promise.then === "function") {
+					req.promise
+						.then(function () {
+							entry.done = true;
+						})
+						.catch(function () {
+							entry.done = true;
+						});
+				}
+			} catch (e) {
+				// ignore
+			}
+		};
+
+		if (promiseOrReq && typeof promiseOrReq.then === "function") {
+			entry.startPromise = promiseOrReq;
+			promiseOrReq
+				.then(function (req) {
+					bindReq(req);
+					return req;
+				})
+				.catch(function () {
+					entry.done = true;
+				});
+		} else {
+			bindReq(promiseOrReq);
+		}
+	} catch (e) {
+		// ignore
+	}
+};
+
+AIBridge.prototype._pruneTrackedLocalTurns = function () {
+	var self = this;
+	try {
+		if (!self._trackedLocalTurns || !self._trackedLocalTurns.length) return;
+		var now = Date.now();
+		var maxAge = typeof self._trackedLocalTurnsMaxAgeMs === "number" ? self._trackedLocalTurnsMaxAgeMs : 30000;
+		self._trackedLocalTurns = self._trackedLocalTurns.filter(function (e) {
+			if (!e) return false;
+			if (e.done) return false;
+			if (e.callAt && now - e.callAt > maxAge) return false;
+			return true;
+		});
+	} catch (e) {
+		// ignore
+	}
+};
+
+AIBridge.prototype._getLatestTrackedLocalTurnEntry = function () {
+	var self = this;
+	try {
+		self._pruneTrackedLocalTurns();
+		var arr = self._trackedLocalTurns || [];
+		for (var i = arr.length - 1; i >= 0; i -= 1) {
+			var e = arr[i];
+			if (!e || e.done) continue;
+			return e;
+		}
+		return null;
+	} catch (e) {
+		return null;
+	}
+};
+
+AIBridge.prototype._tryUpdateLatestLocalTurnRequest = function (asrOrNlu, meta) {
+	var self = this;
+	try {
+		if (typeof asrOrNlu === "string") {
+			asrOrNlu = String(asrOrNlu || "").trim();
+			if (!asrOrNlu) return Promise.resolve(false);
+		}
+		var entry = self._getLatestTrackedLocalTurnEntry();
+		if (!entry) {
+			if (rlog) {
+				var preview = "";
+				try {
+					preview = typeof asrOrNlu === "string" ? String(asrOrNlu) : String((meta && meta.text) || "");
+				} catch (e0) {
+					preview = "";
+				}
+				rlog.debug("ai-bridge", "no tracked local turn to update", { text: String(preview || "").slice(0, 80) });
+			}
+			return Promise.resolve(false);
+		}
+		return self._tryUpdateLocalTurnEntry(entry, asrOrNlu, meta);
+	} catch (e) {
+		return Promise.resolve(false);
+	}
+};
+
+AIBridge.prototype._setGlobalListeningFlag = function (isListening) {
+	try {
+		global.__AI_BRIDGE_LISTENING = !!isListening;
+	} catch (e) {
+		// ignore
+	}
+};
+
+AIBridge.prototype._stopTtsBestEffort = function () {
+	var self = this;
+	try {
+		if (self.jibo && self.jibo.tts && typeof self.jibo.tts.stop === "function") {
+			self.jibo.tts.stop();
+		}
+	} catch (e) {
+		// ignore
+	}
+};
 
 AIBridge.prototype._loadConfig = function () {
 	var self = this;
@@ -1136,6 +1745,11 @@ AIBridge.prototype._loadConfig = function () {
 		if (typeof cfg.followupEnabled === "boolean") self.followupEnabled = cfg.followupEnabled;
 		if (typeof cfg.followupDelayMs === "number") self.followupDelayMs = Math.max(0, Math.min(5000, Math.floor(cfg.followupDelayMs)));
 		if (cfg.wakeupChitchatPhrases && cfg.wakeupChitchatPhrases.length) self.wakeupChitchatPhrases = cfg.wakeupChitchatPhrases;
+		if (typeof cfg.suppressWakeGreetings === "boolean") self.suppressWakeGreetings = cfg.suppressWakeGreetings;
+		if (typeof cfg.jetstreamOfflineFallbackEnabled === "boolean") self.jetstreamOfflineFallbackEnabled = cfg.jetstreamOfflineFallbackEnabled;
+		if (typeof cfg.jetstreamInjectOnHjHeard === "boolean") self.jetstreamInjectOnHjHeard = cfg.jetstreamInjectOnHjHeard;
+		if (typeof cfg.aiForwardingOnlyAllowedSkills === "boolean") self.aiForwardingOnlyAllowedSkills = cfg.aiForwardingOnlyAllowedSkills;
+		if (cfg.aiForwardingAllowedSkills && cfg.aiForwardingAllowedSkills.length) self.aiForwardingAllowedSkills = cfg.aiForwardingAllowedSkills;
 
 		if (rlog) {
 			rlog.info("ai-bridge", "loaded config", {
@@ -1144,12 +1758,231 @@ AIBridge.prototype._loadConfig = function () {
 				mode: self.mode,
 				url: self.serverBaseUrl,
 				useAsrServiceStt: self.useAsrServiceStt,
+				suppressWakeGreetings: self.suppressWakeGreetings,
+				jetstreamOfflineFallbackEnabled: self.jetstreamOfflineFallbackEnabled,
 			});
 		}
 	} catch (e) {
 		if (rlog) {
 			rlog.warn("ai-bridge", "config load failed", { err: String(e && (e.stack || e.message || e)), path: String(self.configPath || "") });
 		}
+	}
+};
+
+AIBridge.prototype._isAiForwardingAllowed = function () {
+	var self = this;
+	try {
+		return self._isAiForwardingAllowedForSkill(self._currentSkill);
+	} catch (e) {
+		return true;
+	}
+};
+
+AIBridge.prototype._isAiForwardingAllowedForSkill = function (skillId) {
+	var self = this;
+	try {
+		if (!self.aiForwardingOnlyAllowedSkills) return true;
+		var cur = String(skillId || "");
+		if (!cur) return true;
+		var allow = self.aiForwardingAllowedSkills && self.aiForwardingAllowedSkills.length ? self.aiForwardingAllowedSkills : [];
+		for (var i = 0; i < allow.length; i += 1) {
+			var a = String(allow[i] || "");
+			if (!a) continue;
+			if (a === cur) return true;
+			// Accept common variants like "@be/main-menu-verbal" or "@be/main-menu/..."
+			if (cur.indexOf(a + "-") === 0) return true;
+			if (cur.indexOf(a + "/") === 0) return true;
+		}
+		return false;
+	} catch (e) {
+		return true;
+	}
+};
+
+function isCloudFailureLike(text) {
+	try {
+		var s = String(text || "");
+		if (!s) return false;
+		if (/CloudConnection::open/i.test(s)) return true;
+		if (/neo-hub\.jibo\.com/i.test(s)) return true;
+		if (/Host not found/i.test(s)) return true;
+		if (/poco exception/i.test(s)) return true;
+		return false;
+	} catch (e) {
+		return false;
+	}
+}
+
+function normalizeHotwordText(t) {
+	try {
+		t = String(t || "").trim();
+		if (!t) return "";
+		// Common wakeword artifacts.
+		t = t.replace(/^\s*(hey\s+jibo)\b[\s,!.?;:]+/i, "");
+		return t.trim();
+	} catch (e) {
+		return String(t || "").trim();
+	}
+}
+
+function normalizeLocalTurnText(t) {
+	// Local turns inside skills often expect compact answers like "yes"/"no".
+	// If we pass a long phrase containing "yes" the skill can fail simple checks.
+	try {
+		var raw = String(t || "").trim();
+		if (!raw) return "";
+		var s = raw.toLowerCase();
+		// Plain yes/no.
+		var hasYes = /\b(yes|yeah|yep|sure|okay|ok|affirmative)\b/.test(s);
+		var hasNo = /\b(no|nope|nah|negative)\b/.test(s);
+		if (hasYes && !hasNo) return "yes";
+		if (hasNo && !hasYes) return "no";
+		// Feedback phrases that are effectively yes/no.
+		if (/\b(didn't|didnt|not)\s+\b(like|love|enjoy)\b/.test(s)) return "no";
+		if (/\b(i\s+)?(really\s+)?(liked|like|love|loved|enjoyed)\b/.test(s)) return "yes";
+		if (/\b(it\s+was|that\s+was)\s+(great|good|awesome|amazing|nice)\b/.test(s)) return "yes";
+		if (/\b(it\s+was|that\s+was)\s+(bad|terrible|awful|boring)\b/.test(s)) return "no";
+		// If both yes and no words appear, bias to the last one.
+		if (hasYes && hasNo) {
+			var lastYes = s.lastIndexOf("yes");
+			var lastNo = s.lastIndexOf("no");
+			return lastYes > lastNo ? "yes" : "no";
+		}
+		if (/\bdance\b/.test(s)) return "dance";
+		if (/\b(photo|picture|selfie)\b/.test(s)) return "photo";
+		return raw;
+	} catch (e) {
+		return String(t || "").trim();
+	}
+}
+
+function deriveNluFromText(text) {
+	// Minimal offline NLU to unblock tutorial/bot-basics style skills.
+	// Many skills only need result.asr.text; but some hotword-mode flows gate on
+	// result.nlu.intent and/or result.nlu.rules.
+	try {
+		var raw = String(text || "");
+		var s = raw.toLowerCase();
+		var intent = raw;
+		var rules = [];
+		if (/\bdance\b/.test(s)) {
+			intent = "dance";
+			rules = ["globals/global_commands_launch", "tutorial/dance"];
+		} else if (/\b(photo|picture|selfie)\b/.test(s)) {
+			intent = "photo";
+			rules = ["globals/global_commands_launch", "tutorial/take_photo"];
+		} else if (/\b(yes|yeah|yep|sure|okay|ok)\b/.test(s)) {
+			intent = "yes";
+			rules = ["globals/yes_no"];
+		} else if (/\b(no|nope|nah)\b/.test(s)) {
+			intent = "no";
+			rules = ["globals/yes_no"];
+		}
+		return { intent: String(intent), rules: rules, entities: {} };
+	} catch (e) {
+		return { intent: String(text || ""), rules: [], entities: {} };
+	}
+}
+
+AIBridge.prototype._emitSyntheticTurnResult = function (eventName, text, meta) {
+	var self = this;
+	try {
+		var events = self.jibo && self.jibo.jetstream && self.jibo.jetstream.events;
+		if (!events) return;
+		var e = events[eventName];
+		if (!e || typeof e.emit !== "function") return;
+		var types = self.jibo && self.jibo.jetstream && self.jibo.jetstream.types;
+		var status = types && types.TurnResultType && types.TurnResultType.SUCCEEDED ? types.TurnResultType.SUCCEEDED : "SUCCEEDED";
+		var globalFlag = String(eventName || "") === "globalTurnResult";
+		var nlu = deriveNluFromText(text);
+		if (meta && meta.rules && meta.rules.length) {
+			// Merge provided rules (helps match Custom_NLU tokens).
+			try {
+				for (var i = 0; i < meta.rules.length; i += 1) {
+					var r = String(meta.rules[i] || "");
+					if (r && nlu.rules.indexOf(r) === -1) nlu.rules.push(r);
+				}
+			} catch (e2) {
+				// ignore
+			}
+		}
+		var asr = { text: String(text), confidence: 0.6 };
+		var resultObj = null;
+		try {
+			var ListenResultCtor = types && types.ListenResult;
+			if (typeof ListenResultCtor === "function") {
+				resultObj = new ListenResultCtor(asr, nlu, null);
+			}
+		} catch (e3) {
+			resultObj = null;
+		}
+		if (!resultObj) {
+			resultObj = { asr: asr, nlu: nlu, match: null };
+		}
+		var payload = {
+			status: status,
+			global: globalFlag,
+			transID: "offline-" + String(Date.now()),
+			result: resultObj,
+			_offlineInjected: true,
+		};
+		try {
+			e.emit(payload);
+			if (rlog) {
+				rlog.warn("ai-bridge", "emitted synthetic turn result", {
+					event: String(eventName || ""),
+					global: !!globalFlag,
+					rules: nlu && nlu.rules ? nlu.rules.slice(0, 6) : [],
+					text: String(text).slice(0, 120),
+				});
+			}
+		} catch (emitErr) {
+			if (rlog) {
+				rlog.warn("ai-bridge", "synthetic emit threw", {
+					event: String(eventName || ""),
+					err: String(emitErr && (emitErr.stack || emitErr.message || emitErr)),
+					preview: safePreview(payload, 420),
+				});
+			}
+		}
+	} catch (e) {
+		// ignore
+	}
+};
+
+AIBridge.prototype._maybeOfflineInjectFromTurnResult = function (data, eventName) {
+	var self = this;
+	try {
+		if (!self.enabled) return;
+		if (!self.useAsrServiceStt) return;
+		if (!self.jetstreamOfflineFallbackEnabled) return;
+		if (data && data._offlineInjected) return;
+		// Only attempt during the HJ window unless explicitly allowed.
+		if (!self._allowAnyTextNoHJ && Date.now() - self._lastHJAt > self._hjWindowMs) return;
+
+		var status = data && data.status ? String(data.status) : "";
+		var text = extractAsrText(data);
+		var msg = (data && (data.message || data.error || data.err)) ? String(data.message || data.error || data.err) : "";
+		var should = false;
+		if (status && /FAILED|TIMEOUT/i.test(status)) should = true;
+		if (isCloudFailureLike(text) || isCloudFailureLike(msg)) should = true;
+		if (!should) return;
+
+		// One-shot capture and inject.
+		self
+			._asrServiceSttOnce("jetstreamFallback:" + String(eventName || ""))
+			.then(function (captured) {
+				captured = String(captured || "").trim();
+				if (!captured) return;
+				captured = normalizeHotwordText(captured);
+				if (!captured) return;
+				self._emitSyntheticTurnResult(eventName, captured);
+			})
+			.catch(function () {
+				// ignore
+			});
+	} catch (e) {
+		// ignore
 	}
 };
 
@@ -1230,11 +2063,24 @@ AIBridge.prototype._ensureAsrServiceRunning = function () {
 		});
 };
 
-AIBridge.prototype._captureTextViaAsrService = function (source) {
+
+AIBridge.prototype._asrServiceSttOnce = function (source) {
 	var self = this;
 	if (!self.enabled) return Promise.resolve(null);
 	if (self._inFlight || self._asrServiceInFlight) return Promise.resolve(null);
 	self._asrServiceInFlight = true;
+
+	if (self.suppressWakeGreetings) {
+		self._setGlobalListeningFlag(true);
+		// Stop any already-playing greeting, and re-stop shortly after (greeting can start a beat later).
+		self._stopTtsBestEffort();
+		setTimeout(function () {
+			self._stopTtsBestEffort();
+		}, 250);
+		setTimeout(function () {
+			self._stopTtsBestEffort();
+		}, 700);
+	}
 
 	var host = String(self.asrServiceHost || "127.0.0.1");
 	var port = typeof self.asrServicePort === "number" ? self.asrServicePort : Number(self.asrServicePort) || 8088;
@@ -1259,6 +2105,9 @@ AIBridge.prototype._captureTextViaAsrService = function (source) {
 
 	var done = function () {
 		self._asrServiceInFlight = false;
+		if (self.suppressWakeGreetings) {
+			self._setGlobalListeningFlag(false);
+		}
 	};
 
 	var fail = function (e) {
@@ -1266,6 +2115,9 @@ AIBridge.prototype._captureTextViaAsrService = function (source) {
 			rlog.warn("ai-bridge", "asr-service stt failed", { err: String(e && (e.stack || e.message || e)), source: source || "asr-service" });
 		}
 		self._asrServiceInFlight = false;
+		if (self.suppressWakeGreetings) {
+			self._setGlobalListeningFlag(false);
+		}
 	};
 
 	var startPayload = {
@@ -1290,13 +2142,7 @@ AIBridge.prototype._captureTextViaAsrService = function (source) {
 				if (debugWs && rlog && seen <= 6) {
 					rlog.debug("ai-bridge", "asr-service ws msg", { idx: seen, raw: String(msg || "").slice(0, 500) });
 				}
-				var evt = null;
-				try {
-					evt = JSON.parse(String(msg || ""));
-				} catch (e) {
-					return;
-				}
-				if (!evt || typeof evt !== "object") return;
+				var listenResult = buildJetstreamListenResult(text, nlu);
 				var eventType = evt.event_type || evt.eventType || evt.event || evt.type;
 				if (eventType !== "speech_to_text_final") return;
 
@@ -1376,10 +2222,11 @@ AIBridge.prototype._captureTextViaAsrService = function (source) {
 			if (rlog) {
 				rlog.info("ai-bridge", "asr-service text", { chars: String(text).length, text: String(text).slice(0, 160), ms: Date.now() - t0, source: source || "asr-service" });
 			}
-			return self._sendText(text, "asr-service:" + String(source || ""));
+			return String(text);
 		})
-		.then(function () {
+		.then(function (text) {
 			done();
+			return text;
 		})
 		.catch(function (e) {
 			try {
@@ -1397,7 +2244,17 @@ AIBridge.prototype._captureTextViaAsrService = function (source) {
 		})
 		.catch(function (e) {
 			fail(e);
+			return null;
 		});
+};
+
+AIBridge.prototype._captureTextViaAsrService = function (source) {
+	var self = this;
+	return self._asrServiceSttOnce(source).then(function (text) {
+		text = String(text || "").trim();
+		if (!text) return;
+		return self._sendText(text, "asr-service:" + String(source || ""));
+	});
 };
 
 AIBridge.prototype._scheduleOfflineAudioFallback = function (reason, delayMs) {
@@ -1574,6 +2431,9 @@ AIBridge.prototype._installOpenHook = function () {
 		beFramework.BeSkill.registerOpenHook(function (lastSkill, nextSkill, results) {
 			return function (resolve) {
 				try {
+					// Track which BE skill is active; used to avoid interfering with built-in flows.
+					self._currentSkill = String(nextSkill || "");
+
 					if (!self.enabled) return resolve();
 					if (self.mode !== InputMode.TEXT && !self._pendingTextFallback) return resolve();
 					if (!self._allowAnyTextNoHJ && Date.now() - self._lastHJAt > self._hjWindowMs) return resolve();
@@ -2268,6 +3128,11 @@ AIBridge.prototype.start = function () {
 			// ignore
 		}
 		try {
+			this._installJetstreamStartLocalTurnHook();
+		} catch (e1) {
+			// ignore
+		}
+		try {
 			this.setupTunables();
 		} catch (e) {
 			if (rlog && typeof rlog.raw === "function") {
@@ -2284,6 +3149,9 @@ AIBridge.prototype.start = function () {
 			}
 			if (ev && ev.localTurnResult && typeof ev.localTurnResult.on === "function") {
 				ev.localTurnResult.on(this._onLocalTurnResult);
+			}
+			if (ev && ev.localTurnStarted && typeof ev.localTurnStarted.on === "function") {
+				ev.localTurnStarted.on(this._onLocalTurnStarted);
 			}
 			if (rlog) {
 				rlog.info("ai-bridge", "started", { mode: this.mode, serverUrl: this.serverBaseUrl, recordSeconds: this.recordSeconds });
@@ -2353,6 +3221,7 @@ AIBridge.prototype._speak = function (text) {
 AIBridge.prototype._handleHJHeard = function () {
 	var self = this;
 	self._lastHJAt = Date.now();
+	var skillAtHJ = String(self._currentSkill || "");
 	// Clear any prior fallback request window.
 	self._pendingTextFallback = false;
 	self._offlineAudioAttempts = 0;
@@ -2368,7 +3237,28 @@ AIBridge.prototype._handleHJHeard = function () {
 	}
 	if (self.useAsrServiceStt) {
 		if (self._inFlight) return;
-		return self._captureTextViaAsrService("hjHeard");
+		// Capture once; optionally inject into jetstream for other skills,
+		// and optionally forward to our AI server.
+		return self._asrServiceSttOnce("hjHeard").then(function (text) {
+			text = String(text || "").trim();
+			if (!text) return;
+			text = normalizeHotwordText(text);
+			if (!text) return;
+			if (self.jetstreamOfflineFallbackEnabled && self.jetstreamInjectOnHjHeard) {
+				self._emitSyntheticTurnResult("globalTurnResult", text);
+			}
+			var allowForward = self._isAiForwardingAllowedForSkill(skillAtHJ);
+			if (allowForward) {
+				return self._sendText(text, "asr-service:hjHeard");
+			}
+			if (rlog) {
+				rlog.debug("ai-bridge", "suppressed ai forward (skill gating)", {
+					skillAtHJ: String(skillAtHJ || ""),
+					currentSkill: String(self._currentSkill || ""),
+					text: String(text).slice(0, 120),
+				});
+			}
+		});
 	}
 	if (self.mode !== InputMode.AUDIO) {
 		return;
@@ -2396,9 +3286,17 @@ AIBridge.prototype._handleTurnResult = function (data, eventName) {
 	if (!self.enabled) {
 		return;
 	}
-	// If we're using the local ASR service STT pipeline, ignore cloud turn-results
-	// to avoid duplicate sends.
+	try {
+		if (String(eventName || "") === "localTurnResult") {
+			self._lastLocalTurnResultAt = Date.now();
+		}
+	} catch (e0) {
+		// ignore
+	}
+	// If we're using the local ASR service STT pipeline, don't forward these to the AI,
+	// but *do* use them as a signal to inject offline text for other skills.
 	if (self.useAsrServiceStt) {
+		self._maybeOfflineInjectFromTurnResult(data, String(eventName || "globalTurnResult"));
 		return;
 	}
 	if (rlog) {

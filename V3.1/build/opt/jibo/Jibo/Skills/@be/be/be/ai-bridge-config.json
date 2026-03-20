@@ -26,6 +26,14 @@
     "good evening"
   ],
 
+  "suppressWakeGreetings": true,
+
+  "jetstreamOfflineFallbackEnabled": true,
+  "jetstreamInjectOnHjHeard": true,
+
+  "aiForwardingOnlyAllowedSkills": true,
+  "aiForwardingAllowedSkills": ["@be/main-menu", "@be/idle"],
+
   "followupEnabled": true,
   "followupDelayMs": 250
 }

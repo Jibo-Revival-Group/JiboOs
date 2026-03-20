@@ -1,0 +1,29 @@
+{
+  "listen": {
+    "bindHost": "0.0.0.0",
+    "port": 9000,
+    "path": "/v1/listen"
+  },
+  "asrService": {
+    "baseUrl": "http://192.168.1.15:8088",
+    "wsPath": "/simple_port",
+    "timeoutMs": 15000
+  },
+  "nlu": {
+    "enabled": true
+  },
+  "gqaShim": {
+    "enabled": true,
+    "bindHost": "0.0.0.0",
+    "port": 8080,
+    "timeoutMs": 20000,
+    "ollama": {
+      "baseUrl": "http://127.0.0.1:11434",
+      "model": "phi3.5",
+      "systemPrompt": "You are Jibo, a friendly social robot. Reply in 1-2 short spoken sentences."
+    }
+  },
+  "logging": {
+    "level": "info"
+  }
+}

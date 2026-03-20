@@ -27,6 +27,26 @@ function strIncludes(s, needle) {
     return (typeof s === 'string') && (s.indexOf(needle) !== -1);
 }
 
+function getResourcePathString(resourcePath) {
+    try {
+        if (!resourcePath) return '';
+        if (typeof resourcePath === 'string') return resourcePath;
+        if (typeof resourcePath === 'object') {
+            return String(resourcePath.id || resourcePath.src || resourcePath.path || '');
+        }
+        return String(resourcePath);
+    } catch (e) {
+        return '';
+    }
+}
+
+function isGreetingAnimationResource(p) {
+    if (!p) return false;
+    // Example observed:
+    // /opt/jibo/Jibo/Skills/@be/be/node_modules/jibo-anim-db-animations/animations/greetings-goodbyes/greetings/greetings_06.keys
+    return strIncludes(p, 'animations/greetings-goodbyes/greetings/') || strIncludes(p, 'greetings-goodbyes/greetings/greetings_');
+}
+
 // Optional UDP logger (Python logd). Safe fallback if unavailable.
 let robotLogger = null;
 try {
@@ -578,6 +598,21 @@ function patchLoader(jibo, skillsRoot) {
     jibo.loader.load = function(resourcePath, callback) {
         // Log all resource loads to see what's happening
         log('>>> jibo.loader.load called with:', resourcePath);
+
+        // Suppress wake greeting animations while the AI bridge is actively listening.
+        // (AI bridge sets global.__AI_BRIDGE_LISTENING during ASR capture.)
+        try {
+            const p = getResourcePathString(resourcePath);
+            if (global.__AI_BRIDGE_LISTENING && isGreetingAnimationResource(p)) {
+                warn('suppressing greeting animation load while listening:', p);
+                if (callback) {
+                    try { callback(new Error('suppressed greeting while listening')); } catch (e) {}
+                }
+                return;
+            }
+        } catch (e) {
+            // ignore
+        }
         
         // Check if this is loading a dynamic submenu
         if (resourcePath && strStartsWith(resourcePath, 'dynamic-submenu-')) {
