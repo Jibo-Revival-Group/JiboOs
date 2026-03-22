@@ -1,0 +1,12 @@
+[
+  {
+    "id": "plex-music",
+    "type": "skill",
+    "title": "Plex Music",
+    "icon": "resources/icons/radio.png",
+    "color": "purple",
+    "skillId": "@be/plex-music",
+    "description": "Browse your Plex music library (WIP)",
+    "order": 55
+  }
+]

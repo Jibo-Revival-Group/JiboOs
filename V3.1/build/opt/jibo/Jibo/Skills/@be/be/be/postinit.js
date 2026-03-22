@@ -54,6 +54,26 @@ exports.postInit = function (err) {
         this.log.warn('Dynamic skills patch failed (non-fatal):', e.message || e);
     }
 
+    // Optional: dynamically load skills referenced by modular menu entries.
+    // This is the missing piece for “menu entry exists” => “skill is launchable”.
+    try {
+        const dynSkills = require('./dynamic-skills');
+        const res = dynSkills.loadMissingSkillsFromMenuEntries(this);
+        try {
+            this.log.info('Dynamic skill load complete', {
+                loaded: res && res.loaded ? res.loaded.length : 0,
+                failed: res && res.failed ? res.failed.length : 0,
+                skillsRoot: res && res.skillsRoot,
+                providersDir: res && res.providersDir
+            });
+        } catch (e2) {
+            // ignore
+        }
+    }
+    catch (e) {
+        this.log.warn('Dynamic skill loader failed (non-fatal):', e.message || e);
+    }
+
     // Optional: AI Bridge (modular; can run models off-robot for now)
     try {
         if (rlog && typeof rlog.raw === 'function') {
