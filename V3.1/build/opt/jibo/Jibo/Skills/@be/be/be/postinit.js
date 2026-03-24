@@ -4,6 +4,7 @@ const jibo = require('jibo');
 let rlog = null;
 try {
     rlog = require('./robot-logger');
+    if (rlog) global.__rlog = rlog;
 } catch (e) {
     // ignore
 }

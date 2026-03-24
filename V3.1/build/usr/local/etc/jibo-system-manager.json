@@ -504,7 +504,9 @@
             "environment": {
                 "DISPLAY": ":0",
                 "XAUTHORITY": "/tmp/.Xauthority",
-                "XDG_CONFIG_HOME": "/opt/home/jibo-skill/.config"
+                "XDG_CONFIG_HOME": "/opt/home/jibo-skill/.config",
+                "JIBO_HUB_SHIM_HOST": "192.168.1.28",
+                "JIBO_GQA_ENDPOINT": "http://192.168.1.28:8080"
             },
             "path": {
                 "jibo": [

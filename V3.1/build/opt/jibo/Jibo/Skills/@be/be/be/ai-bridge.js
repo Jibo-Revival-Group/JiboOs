@@ -3122,6 +3122,12 @@ AIBridge.prototype.setupTunables = function () {
 	};
 
 AIBridge.prototype.start = function () {
+		// ── DISABLED: skip all hooks/listeners to eliminate interference ──
+		if (rlog) {
+			rlog.info("ai-bridge", "start() SKIPPED – ai-bridge disabled for hub-shim debugging", {});
+		}
+		return;
+		// ── end disabled block ──
 		try {
 			this._loadConfig();
 		} catch (e0) {

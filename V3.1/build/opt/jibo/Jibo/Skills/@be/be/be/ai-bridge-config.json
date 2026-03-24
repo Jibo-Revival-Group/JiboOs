@@ -6,7 +6,7 @@
   "recordSeconds": 5,
   "useDumpStateAudio": true,
 
-  "useAsrServiceStt": true,
+  "useAsrServiceStt": false,
   "asrServiceHost": "127.0.0.1",
   "asrServicePort": 8088,
   "asrAudioSourceId": "alsa1",
@@ -28,8 +28,8 @@
 
   "suppressWakeGreetings": true,
 
-  "jetstreamOfflineFallbackEnabled": true,
-  "jetstreamInjectOnHjHeard": true,
+  "jetstreamOfflineFallbackEnabled": false,
+  "jetstreamInjectOnHjHeard": false,
 
   "aiForwardingOnlyAllowedSkills": true,
   "aiForwardingAllowedSkills": ["@be/main-menu", "@be/idle"],
