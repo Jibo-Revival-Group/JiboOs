@@ -1,0 +1,7 @@
+{
+  "id": "@be/rosbridge",
+  "title": "ROS Bridge",
+  "description": "Connect robot to ROS via rosbridge websocket",
+  "entryPoint": "@be/rosbridge",
+  "hidden": true
+}

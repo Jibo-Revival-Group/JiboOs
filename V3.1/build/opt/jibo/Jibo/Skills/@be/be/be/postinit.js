@@ -98,6 +98,24 @@ exports.postInit = function (err) {
             // ignore
         }
     }
+    // Optional: rosbridge connector (connects to external rosbridge websocket)
+    try {
+        try {
+            var rosbridge = require('./rosbridge');
+            if (rosbridge && typeof rosbridge.init === 'function') {
+                rosbridge.init(this, jibo);
+                if (rlog && typeof rlog.raw === 'function') rlog.raw('[BE] rosbridge connector initialized');
+                if (rlog && typeof rlog.info === 'function') rlog.info('be', 'rosbridge connector initialized');
+                else this.log.info('rosbridge connector initialized');
+            }
+        } catch (e) {
+            if (rlog && typeof rlog.raw === 'function') rlog.raw('[BE] rosbridge module not present or failed to init (ok)');
+            else this.log.info('rosbridge module not present or failed to init (ok)');
+        }
+    } catch (e) {
+        if (rlog && typeof rlog.raw === 'function') rlog.raw('[BE] rosbridge init failed: ' + String(e && (e.stack || e.message || e)));
+        this.log.warn('rosbridge init failed (non-fatal):', e.message || e);
+    }
     
     jibo.face.views.changeView({ removeAll: true, leaveEmpty: true }, () => {
         this.selectFirstSkill(this.launchFirstSkill.bind(this));
