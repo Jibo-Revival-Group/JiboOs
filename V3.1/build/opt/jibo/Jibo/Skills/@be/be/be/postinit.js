@@ -9,6 +9,8 @@ try {
     // ignore
 }
 
+const beApi = require('./be-api');
+
 exports.postInit = function (err) {
     this.log.debug('postInit !!');
 
@@ -23,6 +25,21 @@ exports.postInit = function (err) {
         // ignore
     }
 
+    // Start BE HTTP API for eye/lightring control (always attempt, even if error)
+    try {
+        beApi.setJiboRef(jibo, this.log, rlog);
+        beApi.start();
+        if (rlog && typeof rlog.raw === 'function') {
+            rlog.raw('[BE-API] HTTP server started');
+        } else {
+            this.log.info('BE-API HTTP server started');
+        }
+    } catch (e) {
+        if (rlog && typeof rlog.raw === 'function') {
+            rlog.raw('[BE-API] HTTP server failed to start: ' + String(e && (e.stack || e.message || e)));
+        }
+        this.log.warn('BE-API HTTP server failed to start', e);
+    }
     if (err) {
         this.log.error(err);
         this.initDoneCallback(err);

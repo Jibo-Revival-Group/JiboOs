@@ -128,6 +128,10 @@ class Be {
                         }
                         catch (err) {
                             this.log.warn('Error setting up listening for log level notifications', err);
+                                // Explicitly call postInit on main BE skill instance to ensure BE-API server starts
+                                if (typeof this.postInit === 'function') {
+                                    this.postInit();
+                                }
                         }
                     }
                     if (this.packageInfo.jibo.debug.resourceLeak) {
