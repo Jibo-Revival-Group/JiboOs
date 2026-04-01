@@ -179,6 +179,117 @@ function httpJsonPost(urlString, payload, timeoutMs) {
 	});
 }
 
+// Streaming NDJSON POST — reads the server response line-by-line and calls
+// onSentence(sentenceString) for each complete sentence as it arrives.
+// This replicates the original Jibo hub pattern: the robot starts speaking
+// while the server is still generating the rest of the response.
+// Returns a Promise that resolves to the full reply string.
+function httpStreamingPost(urlString, payload, onSentence, timeoutMs) {
+	timeoutMs = typeof timeoutMs === "number" ? timeoutMs : 120000;
+
+	var parsed = urlLib.parse(urlString);
+	var isHttps = parsed.protocol === "https:";
+	var bodyStr = JSON.stringify(payload || {});
+	var body = new Buffer(bodyStr, "utf8");
+
+	var requestOptions = {
+		protocol: parsed.protocol,
+		hostname: parsed.hostname,
+		port: parsed.port || (isHttps ? 443 : 80),
+		path: parsed.path || "/",
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			"Content-Length": body.length,
+		},
+		timeout: timeoutMs,
+	};
+
+	return new Promise(function (resolve, reject) {
+		var req = (isHttps ? https : http).request(requestOptions, function (res) {
+			if (res.statusCode && (res.statusCode < 200 || res.statusCode >= 300)) {
+				var errChunks = [];
+				res.on("data", function (d) { errChunks.push(d); });
+				res.on("end", function () {
+					reject(new Error("AI Bridge streaming: HTTP " + res.statusCode + ": " + Buffer.concat(errChunks).toString("utf8")));
+				});
+				return;
+			}
+
+			var fullReply = "";
+			var lineBuf = "";
+
+			res.on("data", function (chunk) {
+				lineBuf += chunk.toString("utf8");
+
+				// Process complete lines (NDJSON = one JSON object per line)
+				var lines = lineBuf.split("\n");
+				// Keep the last (possibly incomplete) line in the buffer
+				lineBuf = lines.pop() || "";
+
+				for (var i = 0; i < lines.length; i++) {
+					var line = lines[i].replace(/^\s+|\s+$/g, "");
+					if (!line) continue;
+					try {
+						var obj = JSON.parse(line);
+					} catch (e) {
+						continue; // skip malformed lines
+					}
+
+					if (obj.done && obj.reply) {
+						fullReply = obj.reply;
+					}
+					if (obj.sentence && !obj.done) {
+						try {
+							onSentence(obj.sentence);
+						} catch (e) {
+							// don't let TTS errors kill the stream
+						}
+					}
+					// Handle error/fallback in the done+sentence case (ollama down)
+					if (obj.done && obj.sentence) {
+						try {
+							onSentence(obj.sentence);
+						} catch (e) {
+							// ignore
+						}
+						if (!fullReply) fullReply = obj.sentence;
+					}
+				}
+			});
+
+			res.on("end", function () {
+				// Process any remaining data in the buffer
+				var remaining = (lineBuf || "").replace(/^\s+|\s+$/g, "");
+				if (remaining) {
+					try {
+						var obj = JSON.parse(remaining);
+						if (obj.reply) fullReply = obj.reply;
+						if (obj.sentence && !obj.done) {
+							try { onSentence(obj.sentence); } catch (e) { /* ignore */ }
+						}
+						if (obj.done && obj.sentence) {
+							try { onSentence(obj.sentence); } catch (e) { /* ignore */ }
+							if (!fullReply) fullReply = obj.sentence;
+						}
+					} catch (e) {
+						// ignore
+					}
+				}
+				resolve(fullReply || "");
+			});
+		});
+
+		req.on("error", reject);
+		req.on("timeout", function () {
+			req.destroy(new Error("AI Bridge: streaming request timeout"));
+		});
+
+		req.write(body);
+		req.end();
+	});
+}
+
 function httpJsonPostRaw(urlString, payload, timeoutMs) {
 	timeoutMs = typeof timeoutMs === "number" ? timeoutMs : 6000;
 
@@ -2481,7 +2592,7 @@ AIBridge.prototype._sendText = function (text, source) {
 	var t0 = Date.now();
 	var url = self.serverBaseUrl.replace(/\/+$/, "") + "/v1/chat/text";
 	if (rlog) {
-		rlog.info("ai-bridge", "sending text", {
+		rlog.info("ai-bridge", "sending text (streaming)", {
 			source: source || "text",
 			chars: String(text).length,
 			url: url,
@@ -2489,15 +2600,71 @@ AIBridge.prototype._sendText = function (text, source) {
 		});
 	}
 
-	return httpJsonPost(url, { text: text })
-		.then(function (resp) {
+	// TTS sentence queue: speak sentences in order, overlapping network + TTS.
+	// This is how the original Jibo system achieved sub-5-second perceived latency:
+	// start speaking the first sentence while the LLM is still generating the rest.
+	var ttsQueue = [];
+	var ttsRunning = false;
+	var firstSentenceAt = 0;
+
+	function drainTtsQueue() {
+		if (ttsRunning) return;
+		if (ttsQueue.length === 0) return;
+		ttsRunning = true;
+		var sentence = ttsQueue.shift();
+		if (!firstSentenceAt) {
+			firstSentenceAt = Date.now();
 			if (rlog) {
-				rlog.info("ai-bridge", "text request complete", { ms: Date.now() - t0, ok: !!(resp && resp.reply) });
+				rlog.info("ai-bridge", "first sentence TTS start", {
+					ms: firstSentenceAt - t0,
+					chars: String(sentence).length,
+					sentence: String(sentence).slice(0, 120),
+				});
 			}
-			var reply = resp && resp.reply ? String(resp.reply) : "";
-			if (!reply) return { reply: "" };
-			return self._speak(reply).then(function () {
-				return { reply: reply };
+		}
+		self._speak(sentence).then(function () {
+			ttsRunning = false;
+			drainTtsQueue();
+		}).catch(function () {
+			ttsRunning = false;
+			drainTtsQueue();
+		});
+	}
+
+	function onSentence(sentence) {
+		if (!sentence || !String(sentence).trim()) return;
+		if (rlog) {
+			rlog.info("ai-bridge", "stream sentence received", {
+				ms: Date.now() - t0,
+				chars: String(sentence).length,
+				sentence: String(sentence).slice(0, 120),
+				queueLen: ttsQueue.length,
+			});
+		}
+		ttsQueue.push(String(sentence));
+		drainTtsQueue();
+	}
+
+	return httpStreamingPost(url, { text: text }, onSentence)
+		.then(function (fullReply) {
+			if (rlog) {
+				rlog.info("ai-bridge", "streaming request complete", {
+					ms: Date.now() - t0,
+					firstSentenceMs: firstSentenceAt ? firstSentenceAt - t0 : null,
+					replyChars: String(fullReply).length,
+				});
+			}
+
+			// Wait for remaining TTS queue to finish before releasing in-flight.
+			return new Promise(function (resolve) {
+				function waitForTts() {
+					if (ttsQueue.length === 0 && !ttsRunning) {
+						resolve({ reply: fullReply || "" });
+					} else {
+						setTimeout(waitForTts, 100);
+					}
+				}
+				waitForTts();
 			});
 		})
 		.catch(function (e) {

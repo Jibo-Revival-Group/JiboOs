@@ -13,6 +13,7 @@ var state = {
     ws: null,
     subId: null,
     reconnectTimer: null,
+    lastProcessed: {},
 };
 
 // Robot logger (available on BE runtime)
@@ -41,6 +42,51 @@ function rlogWarn(tag, text, data) {
 
 function parseWsUrl(s) {
     try { return String(s || '').trim(); } catch (e) { return DEFAULT_WS; }
+}
+
+function getCandidateWsUrls(beRuntime) {
+    var list = [];
+    try {
+        var envUrl = process.env.ROSBRIDGE_WS;
+        if (envUrl) list.push(parseWsUrl(envUrl));
+    } catch (e) {}
+    try {
+        var cfg = beRuntime && beRuntime.config && beRuntime.config.rosbridge && beRuntime.config.rosbridge.ws;
+        if (cfg) list.push(parseWsUrl(cfg));
+    } catch (e) {}
+
+    // Common fallbacks
+    list.push('ws://127.0.0.1:9090');
+    list.push(DEFAULT_WS);
+
+    // Attempt gateway-derived host if available
+    try {
+        var os = require('os');
+        var ifaces = os.networkInterfaces();
+        Object.keys(ifaces || {}).forEach(function (k) {
+            (ifaces[k] || []).forEach(function (info) {
+                if (!info || info.internal || info.family !== 'IPv4') return;
+                var parts = String(info.address).split('.');
+                if (parts.length === 4) {
+                    // guess the gateway as .1
+                    parts[3] = '1';
+                    list.push('ws://' + parts.join('.') + ':9090');
+                }
+            });
+        });
+    } catch (e) {}
+
+    // Deduplicate while keeping order
+    var seen = {};
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+        try {
+            var v = String(list[i] || '').trim();
+            if (!v) continue;
+            if (!seen[v]) { seen[v] = true; out.push(v); }
+        } catch (e) {}
+    }
+    return out;
 }
 
 function sendWs(obj) {
@@ -103,8 +149,29 @@ function connect(wsUrl, onMessage) {
         try { data = JSON.parse(evt.data); } catch (e) { rlogWarn('rosbridge', 'json parse failed', { err: String(e), raw: String(evt && evt.data) }); return; }
         // rosbridge wraps messages with { op: 'publish', topic: '...', msg: {...} }
         if (data && data.op === 'publish') {
-            rlogInfo('rosbridge', 'publish received', { topic: data.topic, msg: data.msg });
-            if (data.msg) onMessage && onMessage(data.msg, data.topic);
+            try {
+                var topic = data.topic || 'unknown';
+                // Throttle frequent messages per-topic to avoid blocking the BE event loop.
+                var minMs = parseInt(process.env.ROSBRIDGE_MIN_INTERVAL_MS || '200', 10) || 200;
+                var now = Date.now();
+                var last = state.lastProcessed[topic] || 0;
+                if (now - last < minMs) {
+                    rlogInfo('rosbridge', 'throttled publish', { topic: topic, droppedMs: now - last, minMs: minMs });
+                    return;
+                }
+                state.lastProcessed[topic] = now;
+
+                // Defer handling so heavy work doesn't block the socket message parser.
+                var handler = function () {
+                    try {
+                        rlogInfo('rosbridge', 'publish received', { topic: data.topic, msg: data.msg });
+                        if (data.msg) onMessage && onMessage(data.msg, data.topic);
+                    } catch (e) { rlogWarn('rosbridge', 'publish handler error', { err: String(e) }); }
+                };
+                if (typeof setImmediate === 'function') setImmediate(handler); else setTimeout(handler, 0);
+            } catch (e) {
+                rlogWarn('rosbridge', 'error handling publish', { err: String(e) });
+            }
             return;
         }
         rlogInfo('rosbridge', 'ws message', { op: data && data.op, data: data });
@@ -122,6 +189,82 @@ function scheduleReconnect(wsUrl, onMessage) {
         rlogInfo('rosbridge', 'reconnecting now');
         connect(wsUrl, onMessage);
     }, 5000);
+}
+
+// Try a list of candidate URLs sequentially until one connects.
+function connectToCandidates(beRuntime, onMessage) {
+    var candidates = getCandidateWsUrls(beRuntime);
+    var idx = 0;
+
+    function tryNext() {
+        if (state.ws && state.ws.readyState === 1) return; // already connected
+        if (idx >= candidates.length) {
+            rlogWarn('rosbridge', 'no candidates left, will schedule reconnect');
+            scheduleReconnect(candidates[0], onMessage);
+            return;
+        }
+        var url = candidates[idx++];
+        rlogInfo('rosbridge', 'trying candidate', { url: url });
+
+        // attempt connect and use a short timeout to move to next candidate
+        var tried = false;
+        var timeout = setTimeout(function () {
+            if (tried) return;
+            tried = true;
+            try { if (state.ws) state.ws.close(); } catch (e) {}
+            rlogWarn('rosbridge', 'candidate timeout, trying next', { url: url });
+            // small delay before next
+            setTimeout(tryNext, 250);
+        }, 3500);
+
+        try {
+            // reuse existing connect path but attach temporary handlers
+            var prevOnOpen = state.ws && state.ws.onopen;
+            connect(url, function (msg, topic) {
+                clearTimeout(timeout);
+                onMessage && onMessage(msg, topic);
+            });
+            // when open, cancel other attempts
+            (function (u) {
+                var wsInst = state.ws;
+                if (!wsInst) return;
+                var origOnOpen = wsInst.onopen;
+                wsInst.onopen = function (ev) {
+                    clearTimeout(timeout);
+                    rlogInfo('rosbridge', 'connected candidate', { url: u });
+                    try { if (typeof origOnOpen === 'function') origOnOpen.call(wsInst, ev); } catch (e) {}
+                };
+                // if it closes or errors before open, try next
+                var origOnClose = wsInst.onclose;
+                wsInst.onclose = function (ev) {
+                    clearTimeout(timeout);
+                    if (!tried) {
+                        tried = true;
+                        rlogWarn('rosbridge', 'candidate closed before ready, next', { url: u });
+                        setTimeout(tryNext, 250);
+                    }
+                    try { if (typeof origOnClose === 'function') origOnClose.call(wsInst, ev); } catch (e) {}
+                };
+                var origOnError = wsInst.onerror;
+                wsInst.onerror = function (err) {
+                    clearTimeout(timeout);
+                    if (!tried) {
+                        tried = true;
+                        rlogWarn('rosbridge', 'candidate error, next', { url: u, err: String(err) });
+                        try { if (wsInst) wsInst.close(); } catch (e) {}
+                        setTimeout(tryNext, 250);
+                    }
+                    try { if (typeof origOnError === 'function') origOnError.call(wsInst, err); } catch (e) {}
+                };
+            })(url);
+        } catch (e) {
+            clearTimeout(timeout);
+            rlogWarn('rosbridge', 'connect threw, trying next', { url: url, err: String(e) });
+            setTimeout(tryNext, 250);
+        }
+    }
+
+    tryNext();
 }
 
 function close() {
@@ -255,8 +398,7 @@ exports.init = function (beRuntime, jibo) {
                                         jibo.tts.speak(payload, { mode: jibo.tts.TTSMode ? jibo.tts.TTSMode.SSML : undefined });
                                     } else if (jibo && jibo.tts && typeof jibo.tts.speak === 'function') {
                                         jibo.tts.speak(String(t), { mode: jibo.tts.TTSMode ? jibo.tts.TTSMode.TEXT : undefined });
-                                    } else if (beRuntime && beRuntime.api && typeof beRuntime.api.speak === 'function') {
-                                        beRuntime.api.speak({ text: String(t), mode: useEsml ? 'ssml' : 'text' });
+                                    } else if (beRuntime && beRuntime.api && typeof beRuntime.api.speak === 'function') {                                        beRuntime.api.speak({ text: String(t), mode: useEsml ? 'ssml' : 'text' });
                                     } else if (jibo && jibo.api && typeof jibo.api.speak === 'function') {
                                         jibo.api.speak({ text: String(t), mode: useEsml ? 'ssml' : 'text' });
                                     } else {
