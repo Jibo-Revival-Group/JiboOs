@@ -1,3 +1,4 @@
+# !!!DISCONTINUED!!!
 - - -
 # Jibo Os - openJiboOs
 - - -
